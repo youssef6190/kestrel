@@ -1,0 +1,6 @@
+# Kestrel M3 additions on top of M2/requirements-dev.txt (pinned). Airflow itself comes from the base image.
+streamlit==1.68.0
+altair==6.3.0
+mcp==2.3.0
+sqlglot==30.38.0
+openai==3.65.0

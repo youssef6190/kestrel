@@ -1,0 +1,166 @@
+name: kestrel-m3
+
+# Kestrel Milestone 3.
+#   docker compose up -d --build           postgres, kafka, airflow (:8080), dashboard (:8501), adminer (:8081)
+#   then trigger the DAG "kestrel_pipeline" in the Airflow UI (or: see README "Run")
+#   docker compose --profile agent up -d   + Ollama and the qwen2.5:3b model (bonus 1)
+#
+# One image (M3/Dockerfile) for Airflow, the dashboard and the MCP server. M3 is bind-mounted
+# so the DAG, dashboard and evidence are the files in this folder; the pipeline's working
+# files (Parquet mirror, lake, Spark CSVs) go to ./output/pipeline.
+
+x-app: &app
+  build:
+    context: ..
+    dockerfile: M3/Dockerfile
+  image: kestrel-m3:latest
+  environment: &app-env
+    KESTREL_DB_URL: postgresql+psycopg2://${POSTGRES_USER:-kestrel}:${POSTGRES_PASSWORD:-kestrel}@postgres:5432/${POSTGRES_DB:-kestrel}
+    KESTREL_RO_PASSWORD: ${KESTREL_RO_PASSWORD:-kestrel_ro}
+    KESTREL_KAFKA_BOOTSTRAP: kafka:29092
+    LLM_BASE_URL: http://ollama:11434/v1
+    LLM_MODEL: ${LLM_MODEL:-qwen2.5:3b}
+  volumes:
+    - .:/app/M3
+    - ./output/pipeline:/app/M2/output
+    # the M1/M2 code the tasks call, read-only: what runs is always the code in this checkout
+    # (without these, a change to M1/M2 only takes effect after `docker compose build`)
+    - ../M1/kestrel_m1:/app/M1/kestrel_m1:ro
+    - ../M2/kestrel_m2:/app/M2/kestrel_m2:ro
+  restart: "no"
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kestrel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kestrel}
+      POSTGRES_DB: ${POSTGRES_DB:-kestrel}
+    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "work_mem=64MB", "-c", "max_wal_size=4GB"]
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  adminer:
+    image: adminer:4
+    ports:
+      - "8081:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_DELETE_TOPIC_ENABLE: "true"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Airflow 3 in one container (api-server + scheduler + dag-processor + triggerer), LocalExecutor,
+  # metadata in the "airflow" database. No login: every user is admin (local course setup only).
+  airflow:
+    <<: *app
+    command: ["airflow", "standalone"]
+    environment:
+      <<: *app-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-kestrel}:${POSTGRES_PASSWORD:-kestrel}@postgres:5432/airflow
+      AIRFLOW__CORE__DAGS_FOLDER: /app/M3/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+      AIRFLOW__API__EXPOSE_CONFIG: "False"
+      SPARK_DRIVER_MEMORY: 3g
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/v2/monitor/health > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+  dashboard:
+    <<: *app
+    command: ["python", "-m", "streamlit", "run", "/app/M3/dashboard/app.py", "--server.port=8501", "--server.address=0.0.0.0",
+              "--server.headless=true", "--browser.gatherUsageStats=false"]
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"       # DASHBOARD_PORT=8502 if 8501 is taken on your machine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # bonus 1: a local model for the analyst agent (same setup as Lab 10)
+  ollama:
+    image: ollama/ollama:0.40.16
+    profiles: ["agent"]
+    ports:
+      - "11434:11434"
+    environment:
+      OLLAMA_CONTEXT_LENGTH: 8192
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_MAX_LOADED_MODELS: 1
+      OLLAMA_KEEP_ALIVE: 30m
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  pull-model:
+    image: ollama/ollama:0.40.16
+    profiles: ["agent"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "${LLM_MODEL:-qwen2.5:3b}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  pgdata:
+  ollama:

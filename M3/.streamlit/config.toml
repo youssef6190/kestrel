@@ -1,0 +1,20 @@
+# Streamlit settings for the Kestrel dashboard (read from the working directory: M3/, /app/M3 in compose).
+[theme]
+base = "light"
+primaryColor = "#1F4E79"            # kestrel blue: brand, links, selected filters
+backgroundColor = "#F6F7F9"         # paper
+secondaryBackgroundColor = "#ECEFF3"
+textColor = "#1B2430"               # ink
+borderColor = "#D9DEE5"
+linkColor = "#1F4E79"
+baseRadius = "small"
+showWidgetBorder = true
+
+[theme.sidebar]
+backgroundColor = "#ECEFF3"
+
+[client]
+toolbarMode = "minimal"             # no "Deploy" button: this is a local analyst tool
+
+[browser]
+gatherUsageStats = false
